@@ -47,6 +47,7 @@ REVIEW_ITEMS = (
     "retention is a ceiling",
     "dependency ceilings",
     "python test count",
+    "half decent scale adapter coverage",
 )
 
 STATUS_MARKERS = (

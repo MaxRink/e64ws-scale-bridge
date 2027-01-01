@@ -22,8 +22,13 @@ The scale path uses the same :class:`tools.scale_bridge.ShotDetector` as the
 bridge.  A replay file is JSONL, one ``{"grams": 12.3, "ms": 1000}`` object per
 line; blank lines and ``#`` comments are ignored.
 
-Safety: both listeners bind to loopback by default.  The fixture makes no
-outbound network calls and never contacts a grinder, cloud, or vendor service.
+Safety: both listeners bind to loopback by default.  The default, ``--replay``
+and ``/control/*`` paths are stdlib-only and make no outbound network calls;
+they never contact a grinder, cloud, or vendor service.  The optional live
+``--openscale``/``--hds`` source connects only to the configured scale over
+``ws://`` and needs ``websocket-client`` (``requirements.txt``); the optional
+live ``--ble`` source connects only to the configured BLE scale and needs
+``bleak``.  No live source contacts a grinder or the cloud.
 
 It is a research fixture, not a Xenia replacement.  The grinder must be pointed
 at the host manually; on stock firmware the M2M/cloud flag and the Xenia host
@@ -45,9 +50,25 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 try:  # package mode (repo root) and script mode (tools/ on sys.path)
-    from tools.scale_bridge import ScaleSample, Shot, ShotDetector, iter_replay
+    from tools.hds_adapter import parse_hds_target
+    from tools.scale_bridge import (
+        BleSource,
+        ScaleSample,
+        Shot,
+        ShotDetector,
+        iter_openscale,
+        iter_replay,
+    )
 except ModuleNotFoundError:  # pragma: no cover - direct script execution
-    from scale_bridge import ScaleSample, Shot, ShotDetector, iter_replay
+    from hds_adapter import parse_hds_target
+    from scale_bridge import (
+        BleSource,
+        ScaleSample,
+        Shot,
+        ShotDetector,
+        iter_openscale,
+        iter_replay,
+    )
 
 
 PHASE_IDLE = "idle"
@@ -651,6 +672,49 @@ class XeniaServer:
         if self.verbose:
             self.log(f"replay complete: {len(shots)} shot(s)")
 
+    def start_live_samples(
+        self,
+        samples: Iterable[ScaleSample],
+        *,
+        source_name: str = "live",
+    ) -> threading.Thread:
+        """Feed samples from a live HDS/OpenScale source in a daemon thread.
+
+        Used by the ``--openscale/--hds`` and ``--ble`` CLI options.  A live
+        source is already paced, so ``speed`` is not applied; the detector and
+        state transitions are the same as replay and ``/control/sample``.
+        """
+
+        if not isinstance(source_name, str) or not source_name:
+            raise ValueError("source_name must be a non-empty string")
+        if self._replay_thread is not None and self._replay_thread.is_alive():
+            raise RuntimeError("a replay or live source is already running")
+        self._replay_stop.clear()
+        stop = self._replay_stop
+
+        def worker() -> None:
+            iterator = None
+            try:
+                iterator = iter(samples)
+                for sample in iterator:
+                    if stop.is_set():
+                        break
+                    self.feed_sample(sample)
+            except Exception as exc:  # noqa: BLE001 - reported, not propagated
+                self.log(f"{source_name} source error: {exc}")
+            finally:
+                close = getattr(iterator, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        thread = threading.Thread(target=worker, name=f"xenia-{source_name}", daemon=True)
+        self._replay_thread = thread
+        thread.start()
+        return thread
+
 
 def _make_server(host: str, port: int, owner: XeniaServer, *, role: str) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), _Handler)
@@ -698,11 +762,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="number of /api/v2/mako polls that report finishing before idle (default 1)",
     )
-    replay = parser.add_argument_group("scale replay")
-    replay.add_argument(
+    replay = parser.add_argument_group("scale input (choose one; optional)")
+    source = replay.add_mutually_exclusive_group()
+    source.add_argument(
         "--replay",
         metavar="FILE",
         help='JSONL samples: {"grams": 12.3, "ms": 1000}',
+    )
+    source.add_argument(
+        "--openscale", "--hds", dest="openscale", metavar="HOST",
+        help="live Half Decent Scale / OpenScale Wi-Fi host or ws:// URL",
+    )
+    source.add_argument("--ble", metavar="ADDRESS", help="live BLE scale address/UUID")
+    replay.add_argument(
+        "--openscale-port", type=int, default=None,
+        help="snapshot port when the Wi-Fi host has none (default 80)",
+    )
+    replay.add_argument(
+        "--ble-kind", choices=("auto", "decent", "hds", "generic"), default="auto",
     )
     replay.add_argument(
         "--replay-speed",
@@ -722,12 +799,33 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--replay-speed must be finite and non-negative")
 
     replay_samples: list[ScaleSample] | None = None
+    live_samples: Iterable[ScaleSample] | None = None
+    live_name = ""
     if args.replay:
         try:
             replay_samples = list(iter_replay(args.replay))
         except (OSError, ValueError) as exc:
             print(f"xenia-emulator: {exc}", file=sys.stderr)
             return 2
+    elif args.openscale:
+        try:
+            # Validate the target before the listeners bind so a typo is exit 2
+            # instead of a background "source error" line.
+            parse_hds_target(args.openscale, port=args.openscale_port)
+            live_samples = iter_openscale(
+                args.openscale, port=args.openscale_port, timeout=10.0
+            )
+        except (OSError, ValueError) as exc:
+            print(f"xenia-emulator: {exc}", file=sys.stderr)
+            return 2
+        live_name = "hds-wifi"
+    elif args.ble:
+        try:
+            live_samples = BleSource(args.ble, kind=args.ble_kind).samples()
+        except (OSError, ValueError) as exc:
+            print(f"xenia-emulator: {exc}", file=sys.stderr)
+            return 2
+        live_name = "hds-ble"
 
     try:
         server = XeniaServer(
@@ -758,6 +856,9 @@ def main(argv: list[str] | None = None) -> int:
                 f"({len(replay_samples)} samples, speed {args.replay_speed:g})"
             )
             server.start_replay_samples(replay_samples, speed=args.replay_speed)
+        elif live_samples is not None:
+            print(f"source:         {live_name}")
+            server.start_live_samples(live_samples, source_name=live_name)
         threading.Event().wait()
     except KeyboardInterrupt:
         pass

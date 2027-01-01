@@ -95,7 +95,10 @@ The five Xenia routes are unchanged; the HMI sees the ESP state through
 - `src/main/BleScaleGateway.{h,cpp}` is the NimBLE-central + HTTP transport.
   It is compiled and linked; no BLE/radio test has been run.
 - `tools/esp32_gateway_sim.py` simulates the ESP32 HTTP side against the E64
-  `/api/v2/ingest` endpoint.
+  `/api/v2/ingest` endpoint. Besides synthetic/replay data it accepts the same
+  live HDS sources as the bridge (`--openscale`/`--hds HOST`, or `--ble
+  ADDRESS --ble-kind hds`), so the HDS adapter -> shot detector -> PHP ingest
+  path can be tested end to end before flashing firmware.
 - `tests/run_host_gateway_test.sh` drives the **production**
   `BleScaleGateway` through a virtual scale at the raw NimBLE C boundary:
   advertisement → connect → service/characteristic/CCCD → notifications →

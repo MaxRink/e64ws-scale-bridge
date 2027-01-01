@@ -358,5 +358,36 @@ class LoginErrorMessageTests(unittest.TestCase):
         self.assertEqual(_vendor_hash(password, salt, int(rounds)), expected)
 
 
+class ClientCliErrorTests(unittest.TestCase):
+    def test_login_error_redacts_the_password_from_the_server_body(self) -> None:
+        message = login_error_message(
+            400, '{"console": "bad password s3cr3t"}', secret="s3cr3t"
+        )
+        self.assertNotIn("s3cr3t", message)
+        self.assertIn("<redacted>", message)
+
+    def test_invalid_data_json_is_a_clean_usage_error(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                client_main([
+                    "--host", "192.0.2.1", "--action", "AddBrewEvent",
+                    "--allow-hazardous", "--data", "{not json",
+                ])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--data is not valid JSON", stderr.getvalue())
+
+    def test_missing_token_file_is_exit_2_without_a_traceback(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = client_main([
+                "--host", "192.0.2.1", "--request", "RequestDriverState",
+                "--token-file", "/nonexistent/e64-token",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("e64ws-client:", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

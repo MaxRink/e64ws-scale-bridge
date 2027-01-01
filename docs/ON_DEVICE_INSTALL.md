@@ -4,7 +4,8 @@ Status: **implemented and host/PHP-tested; not yet run on a physical E64.**
 This is the WiFi/rooted path from
 [`ON_DEVICE_SCALE_BRIDGE.md`](ON_DEVICE_SCALE_BRIDGE.md): a small daemon reads
 an OpenScale/HDS `ws://<scale>/snapshot` stream, detects a shot, and writes an
-atomic state file. PHP serves the five Xenia routes on the grinder's own port
+atomic state file. The shared [`tools/hds_adapter.py`](../tools/hds_adapter.py)
+is installed alongside it for the HDS/OpenScale parsers. PHP serves the five Xenia routes on the grinder's own port
 80, so the E64 M2M client can point at `127.0.0.1` or the grinder's LAN address.
 The vendor HMI is **not** patched; the stock M2M screen is the display.
 
@@ -105,14 +106,23 @@ silently replaced by the config value, and a non-string `host`/`url`/`path` is
 refused the same way. An invalid `max_shot_ms`/`finishing_ms`/`timeout` was
 already handled like that.
 
-A `url` is validated as well, by the same function the WebSocket client uses:
-the scheme must be `ws://` (host non-empty, port in 1..65535, a missing port
-means 80), and `wss://` is refused with the reason -- this client has no TLS
-and the scale's snapshot endpoint is a plain `ws://` LAN peer. So
+A `url`/`--hds` target is validated and normalised by the shared
+`tools/hds_adapter.py:parse_hds_target`, the same adapter the host bridge uses:
+a bare `hds.local`, `hds.local:8080`, `http://...` or `ws://...` is accepted
+and becomes a plain `ws://` URL (missing port means 80; host non-empty; port in
+1..65535). `wss://` is refused with the reason -- this client has no TLS and
+the scale's snapshot endpoint is a plain `ws://` LAN peer. So
 `--url ftp://hds.local/snapshot`, `--url ws://hds.local:0/snapshot`,
 `--url ws://hds.local:70000/snapshot` and `--url ws://:80/snapshot` are each
 one line on stderr and exit 1, instead of a daemon that retried the refusal
 with backoff and exited 0 after writing only `connection error` lines.
+`--hds hds.local:8080` is an alias for `--url`.
+
+The daemon also consumes the same typed status frames as the host bridge
+(`{"type": "...", "weight": ..., "ms"/"timer_ms": ...}`) through
+`typed_frame_reading`; an unusable typed frame is logged and skipped. Untyped
+malformed JSON frames are logged (`ignoring malformed frame`) and skipped while
+the connection stays open.
 
 ## What gets installed
 
@@ -341,7 +351,7 @@ image.
 Off-device:
 
 ```sh
-# daemon + bridge + uninstall tests (174 tests; the 15 PHP-endpoint tests skip
+# daemon + bridge + uninstall tests (218 tests; the 15 PHP-endpoint tests skip
 # as a group when php is not on PATH, and the shell tests skip without Docker)
 python3 -m unittest discover -s tests -v
 

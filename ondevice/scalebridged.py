@@ -32,7 +32,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.openscale_client import OpenScaleProtocolError, OpenScaleSnapshot, parse_frame  # noqa: E402
+from tools.hds_adapter import format_host, parse_hds_target, typed_frame_reading  # noqa: E402
+from tools.openscale_client import (  # noqa: E402
+    OpenScaleProtocolError,
+    OpenScaleSnapshot,
+    OpenScaleTypedFrame,
+    parse_frame,
+)
 from tools.scale_bridge import ScaleSample, ShotDetector  # noqa: E402
 
 DEFAULT_STATE = "/run/scale-bridge/state.json"
@@ -69,24 +75,14 @@ class WebSocketError(RuntimeError):
 
 
 def _split_ws_url(url: str) -> tuple[str, int, str]:
-    """Split a plain ``ws://`` URL into host, port and path, or say why not.
+    """Split a scale target into host, port and path, or say why not.
 
-    The one place that decides what a usable scale URL is, so the start-up
-    check and the client cannot drift apart: ``RawWebSocket`` turns a reason
-    into a ``ValueError`` and ``scale_url()`` turns the same reason into the
-    config refusal that ``port`` and ``host`` already get.
-
-    Every case that used to be swallowed is refused here instead:
-
-    * a scheme other than ``ws`` -- ``ftp://hds.local/snapshot`` reached the
-      client, whose ``ValueError`` the reconnect loop retried forever, so the
-      daemon exited 0 having printed only retry lines;
-    * a port of 0 -- ``parts.port or 80`` replaced it with 80 without a word,
-      the same ``or``-swallowing ``args.port or ...`` did one layer up;
-    * a port outside 1..65535 or a non-numeric one -- ``parts.port`` raises
-      there, inside ``RawWebSocket``, and the retry loop swallowed it;
-    * a missing host -- ``ws://:80/x`` has none, and ``connect()`` would have
-      failed on every retry instead of once, at start-up.
+    The shared :func:`tools.hds_adapter.parse_hds_target` is the one place that
+    accepts the same forms as the host bridge (``hds.local`` goodness,
+    ``hds.local:8080``, ``http://...`` and ``ws://...``) and normalises them to
+    a plain ``ws://`` target.  This wrapper adds the on-device refusal reasons
+    and is used by both ``RawWebSocket`` and ``scale_url()`` so start-up
+    validation and the client cannot drift apart.
 
     ``wss://`` is refused rather than half-supported: this client has no TLS
     (the E64 Python has no ``hashlib``, so it cannot even check the server's
@@ -94,31 +90,33 @@ def _split_ws_url(url: str) -> tuple[str, int, str]:
     LAN peer.  A missing port means 80, the documented default.
     """
 
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError as exc:
-        raise ValueError(f"it does not parse: {exc}") from None
-    scheme = parts.scheme.lower()
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("it has no host")
+    text = url.strip()
+    scheme = ""
+    if "://" in text:
+        try:
+            parts = urlsplit(text)
+        except ValueError as exc:
+            raise ValueError(f"it does not parse: {exc}") from None
+        scheme = parts.scheme.lower()
     if scheme == "wss":
         raise ValueError(
             "wss:// needs TLS and this client has none "
             "(the snapshot endpoint is a plain ws:// LAN peer)"
         )
-    if scheme != "ws":
+    if scheme and scheme not in ("ws", "http"):
         raise ValueError(
-            f"the scheme must be ws://, not {parts.scheme or '<missing>'}://"
+            f"the scheme must be ws://, not {scheme}://"
         )
-    if not parts.hostname:
-        raise ValueError("it has no host")
-    if port is None:
-        port = 80
-    elif not 1 <= port <= 65535:
-        raise ValueError(f"the port must be 1..65535, not {port}")
-    path = parts.path or "/"
-    if parts.query:
-        path += "?" + parts.query
-    return (parts.hostname, port, path)
+    try:
+        host, port, path = parse_hds_target(url)
+    except ValueError as exc:
+        message = str(exc)
+        if "has no host" in message:
+            message = "it has no host"
+        raise ValueError(message) from None
+    return host, port, path
 
 
 class RawWebSocket:
@@ -147,7 +145,7 @@ class RawWebSocket:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         request = (
             f"GET {self.path} HTTP/1.1\r\n"
-            f"Host: {self.host}:{self.port}\r\n"
+            f"Host: {format_host(self.host)}:{self.port}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
@@ -454,6 +452,15 @@ class ScaleDaemon:
                     continue
                 if isinstance(frame, OpenScaleSnapshot):
                     self.feed(frame.grams, frame.milliseconds)
+                elif isinstance(frame, OpenScaleTypedFrame):
+                    reading = typed_frame_reading(frame.raw)
+                    if reading is not None:
+                        self.feed(reading[0], reading[1])
+                    else:
+                        self.log(
+                            f"ignoring typed frame without a usable reading: "
+                            f"{frame.frame_type}"
+                        )
         finally:
             ws.close()
             with self._lock:
@@ -536,7 +543,11 @@ def load_config(path: str | None) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="On-device OpenScale/HDS daemon for E64 Xenia")
     parser.add_argument("--config", default=os.environ.get("SCALE_BRIDGE_CONFIG", DEFAULT_CONFIG))
-    parser.add_argument("--url", help="ws://host[:port]/snapshot (overrides config)")
+    parser.add_argument(
+        "--url", "--hds", dest="url",
+        help="scale target: host, host:port, or ws://host[:port]/path "
+             "(overrides config)",
+    )
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     # Every option that also exists in config.json defaults to None so that
@@ -640,27 +651,33 @@ def scale_url(args: argparse.Namespace, config: dict[str, Any]) -> str:
 
     Every part goes through the resolvers above, so a bad ``port``, ``host`` or
     ``url`` in config.json is the same clean refusal as a bad ``max_shot_ms``
-    instead of a ``ValueError``/``AttributeError`` traceback.  A ``url`` that
-    is a string is not usable just because it is a string: it has to be a
-    ``ws://`` URL with a host and a port in 1..65535, so ``--url ftp://...``,
-    ``--url ws://host:0/...``, ``--url ws://host:70000/...`` and
-    ``--url ws://:80/...`` are one line on stderr and a non-zero exit -- the
-    ``RawWebSocket`` refusal they used to hit was caught by ``run_forever``
-    and retried with backoff until the daemon exited 0.
+    instead of a ``ValueError``/``AttributeError`` traceback.  A ``url``/``--hds``
+    is validated and normalised through the shared HDS adapter
+    (:func:`parse_hds_target`), so a bare host, ``host:port``, ``http://`` or
+    ``ws://`` URL is accepted and becomes a plain ``ws://`` URL.  Any other
+    scheme, a missing host or a port outside 1..65535 is one line on stderr and
+    a non-zero exit.
     """
 
     url = args.url if args.url is not None else config.get("url")
     if url is not None:
         url = _require_text("url", url)
         try:
-            _split_ws_url(url)
+            host, port, path = _split_ws_url(url)
         except ValueError as exc:
             raise SystemExit(f"config url {url!r} is not usable: {exc}") from None
-        return url
+        suffix = "" if port == 80 else f":{port}"
+        return f"ws://{format_host(host)}{suffix}{path}"
     host = _resolve_text(args.host, config, "host", "hds.local")
     port = _resolve_port(args.port, config)
     path = _resolve_text(args.path, config, "path", "/snapshot")
-    return f"ws://{host}:{port}{path if path.startswith('/') else '/' + path}"
+    try:
+        resolved_host, resolved_port, resolved_path = parse_hds_target(
+            host, port=port, path=path
+        )
+    except ValueError as exc:
+        raise SystemExit(f"config host {host!r} is not usable: {exc}") from None
+    return f"ws://{format_host(resolved_host)}:{resolved_port}{resolved_path}"
 
 
 def main(argv: list[str] | None = None) -> int:

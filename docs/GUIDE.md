@@ -17,10 +17,18 @@ python3 -m unittest discover -s tests -v
 ### Half Decent Scale / OpenScale over Wi-Fi
 
 The scale serves an unauthenticated WebSocket at `ws://<host>/snapshot` with
-untyped `{"grams": ..., "ms": ...}` snapshots.
+untyped `{"grams": ..., "ms": ...}` snapshots. Typed status frames carrying
+`weight`/`grams` and `ms`/`timer_ms`/`timestamp` are also accepted; an unusable
+typed status frame (missing/non-numeric/bool/non-finite values or a negative
+timestamp) is skipped without ending the stream. A malformed untyped snapshot
+frame (bad JSON, missing/wrong fields or negative `ms`) is still a protocol
+error and ends the host bridge run with exit 2; the on-device daemon logs it
+and keeps the connection open.
 
 ```sh
-python3 tools/scale_bridge.py --openscale hds.local --once --json
+python3 tools/scale_bridge.py --hds hds.local --once --json
+# --openscale is the same flag; full URLs and host:port work too:
+python3 tools/scale_bridge.py --openscale ws://hds.local:80/snapshot --once
 ```
 
 The scale should be on the same trusted LAN. No cloud account is used.
@@ -32,8 +40,15 @@ The notify characteristic is `0000FFF4-0000-1000-8000-00805F9B34FB` in service
 followed by a big-endian 16-bit value in 0.1 g.
 
 ```sh
-python3 tools/scale_bridge.py --ble <address> --ble-kind decent --once
+python3 tools/scale_bridge.py --ble <address> --ble-kind hds --once
+# --ble-kind decent is the historical spelling; --ble-kind auto detects the
+# HDS FFF0 service first and falls back to the generic 0x181D service.
 ```
+
+All HDS/OpenScale wire details are in the shared
+[`tools/hds_adapter.py`](../tools/hds_adapter.py) adapter, so the host bridge,
+the on-device daemon, the ESP32 ingest simulator and the Xenia emulator use the
+same parser and validation rules.
 
 ### Generic BLE Weight Scale
 
@@ -147,6 +162,12 @@ python3 tools/scale_bridge.py --replay examples/shot.jsonl --once --json
 - TLS error: the vendor certificate is self-signed; use `--insecure` only on a
   trusted local network, or provide `--ca-file`.
 - BLE import error: install `bleak`; BLE is not needed for replay or Wi-Fi.
+- Wrong scale address/scheme: pass `hds.local`, `hds.local:8080` or a full
+  `ws://...` URL; `wss://` is refused because the snapshot endpoint is plain
+  local `ws://`.
+- HDS simulator/emulator smoke test without a grinder:
+  `python3 tools/esp32_gateway_sim.py --hds hds.local --token-file /tmp/ingest.token --once`
+  or `python3 tools/xenia_emulator.py --hds hds.local`.
 
 ## 6. What is not automated
 
