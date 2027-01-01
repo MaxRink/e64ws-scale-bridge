@@ -22,10 +22,12 @@ python3 -m pip install -r requirements.txt
 python3 tools/scale_bridge.py --replay examples/shot.jsonl --once --json
 
 # Half Decent Scale / OpenScale Wi-Fi
-python3 tools/scale_bridge.py --openscale hds.local --once
+python3 tools/scale_bridge.py --hds hds.local --once        # --openscale is the same flag
+python3 tools/scale_bridge.py --openscale ws://hds.local:80/snapshot --once
 
 # Decent / Half Decent BLE, or a generic 0x181D scale
 python3 tools/scale_bridge.py --ble AA:BB:CC:DD:EE:FF --ble-kind auto --once
+python3 tools/scale_bridge.py --ble AA:BB:CC:DD:EE:FF --ble-kind hds --once
 
 # Send to a dev-unlocked E64 (stock refuses AddBrewEvent).
 # Use a token file, or log in with the current Owner password.
@@ -72,13 +74,25 @@ next one.
 
 | Input | Command |
 |---|---|
-| OpenScale / Half Decent Scale Wi-Fi `ws://<host>/snapshot` | `--openscale HOST` |
-| Decent / Half Decent BLE `FFF0`/`FFF4` | `--ble ADDRESS --ble-kind decent` |
+| OpenScale / Half Decent Scale Wi-Fi `ws://<host>/snapshot` | `--hds HOST` (alias `--openscale HOST`; bare host, `host:port` or `ws://` URL) |
+| Decent / Half Decent BLE `FFF0`/`FFF4` | `--ble ADDRESS --ble-kind hds` (alias `decent`; `auto` probes both services) |
 | Standard BLE Weight Scale `181D`/`2A9D` | `--ble ADDRESS --ble-kind generic` |
 | JSONL replay | `--replay FILE` |
 
-BLE requires the optional `bleak` package. The parsers are unit-tested; the BLE
-transport needs a real scale.
+All HDS/OpenScale parsing lives in one shared adapter,
+[`tools/hds_adapter.py`](tools/hds_adapter.py), used by the host bridge, the
+on-device daemon, the ESP32 ingest simulator and the Xenia fixture. BLE requires
+the optional `bleak` package. The parsers are unit-tested; the BLE transport
+needs a real scale.
+
+To test the HDS path end to end without a grinder or ESP32, point the ESP32
+ingest simulator or the local Xenia fixture at the same live scale source:
+
+```sh
+python3 tools/esp32_gateway_sim.py --hds hds.local --token-file /tmp/ingest.token --once
+python3 tools/xenia_emulator.py --hds hds.local --replay-speed 0
+# BLE equivalents: --ble AA:BB:CC:DD:EE:FF --ble-kind hds
+```
 
 ## Stock firmware
 
@@ -145,13 +159,13 @@ the assisted dial-in plugin is
 python3 -m unittest discover -s tests -v
 ```
 
-174 Python tests cover the Decent/generic parsers, shot detection, event units,
-the WSS client's timeout/redaction paths, the Xenia emulator routes, the
-on-device daemon, the lighttpd snapshot/restore patch and these docs. **174 is
-what the suite collects; 159 is what it runs on a host without `php`**, and both
-numbers are meant literally: `python3 -m unittest discover -s tests` prints
-`Ran 159 tests ... OK (skipped=1)` here, and `Ran 174 tests ... OK` where `php`
-is on `PATH`. Fifteen of them exercise the on-device Xenia endpoints, WebUI page,
+218 Python tests cover the HDS/OpenScale adapter, parsers, shot detection,
+event units, the WSS client's timeout/redaction paths, the Xenia emulator
+routes, the on-device daemon, the lighttpd snapshot/restore patch and these
+docs. **218 is what the suite collects; 203 is what it runs on a host without
+`php`**, and both numbers are meant literally: `python3 -m unittest discover -s
+tests` prints `Ran 203 tests ... OK (skipped=1)` here, and `Ran 218 tests ...
+OK` where `php` is on `PATH`. Fifteen of them exercise the on-device Xenia endpoints, WebUI page,
 ESP32 ingest and state freshness; they skip as a group when `php` is not on
 `PATH` — `tests/test_ondevice_php.py` raises one `SkipTest` in `setUpClass`, so
 the class contributes one skip and none of its 15 cases to `Ran`. A further

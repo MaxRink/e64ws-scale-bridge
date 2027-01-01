@@ -14,13 +14,15 @@ from tools.scale_bridge import (
     Shot,
     ShotDetector,
     ScaleSample,
+    _print_record,
+    _token_for,
     build_add_brew_event,
     build_parser,
+    iter_openscale as _iter_openscale,
     main,
     parse_ble_weight,
     parse_decent_weight,
     parse_gatt_weight,
-    _print_record,
 )
 
 
@@ -629,6 +631,106 @@ class CliPreflightTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             main(["--replay", "shot.jsonl", "--grinder", "192.0.2.1",
                   "--preflight", "--apply", "--yes"])
+
+
+class HdsCliAliasTests(unittest.TestCase):
+    def test_hds_alias_selects_the_openscale_source(self) -> None:
+        args = build_parser().parse_args(["--hds", "hds.local", "--once"])
+        self.assertEqual(args.openscale, "hds.local")
+        self.assertIsNone(args.ble)
+
+    def test_ble_kind_accepts_the_hds_name_and_resolves_it(self) -> None:
+        args = build_parser().parse_args(["--ble", "AA:BB:CC:DD:EE:FF", "--ble-kind", "hds"])
+        self.assertEqual(args.ble_kind, "hds")
+        source = BleSource(args.ble, kind=args.ble_kind)
+        self.assertEqual(source.kind, "decent")
+        with self.assertRaises(ValueError):
+            BleSource(args.ble, kind="bogus")
+
+    def test_hds_flag_drives_the_bridge_from_the_mocked_stream(self) -> None:
+        samples = [
+            ScaleSample(0.0, 0.0), ScaleSample(0.0, 100.0),
+            ScaleSample(2.0, 200.0), ScaleSample(18.0, 400.0),
+            ScaleSample(18.0, 600.0), ScaleSample(18.0, 800.0),
+        ]
+        output = io.StringIO()
+        with mock.patch("tools.scale_bridge.iter_openscale", return_value=iter(samples)) as source:
+            with contextlib.redirect_stdout(output):
+                code = main([
+                    "--hds", "hds.local", "--once", "--json",
+                    "--baseline-samples", "2", "--min-duration-ms", "200",
+                    "--valid-min-ms", "200", "--stable-ms", "200",
+                ])
+        self.assertEqual(code, 0)
+        self.assertEqual(source.call_args.args[0], "hds.local")
+        record = json.loads(output.getvalue())
+        self.assertEqual(record["event"]["brewWeightMg"], 18000)
+
+
+class PasswordInputTests(unittest.TestCase):
+    def _args(self, **overrides: object):
+        args = build_parser().parse_args([
+            "--replay", "shot.jsonl", "--grinder", "192.0.2.1",
+            "--login-role", "Owner", "--preflight",
+        ])
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    def test_empty_password_file_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "pw")
+            Path(path).write_text("\n", encoding="utf-8")
+            os.chmod(path, 0o600)
+            with self.assertRaises(ValueError):
+                _token_for(self._args(password_file=path))
+
+    def test_password_file_mode_and_cli_password_are_warned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "pw")
+            Path(path).write_text("secret\n", encoding="utf-8")
+            os.chmod(path, 0o644)
+            stderr = io.StringIO()
+            with mock.patch("tools.e64ws_client.login", return_value="tok") as login, \
+                    contextlib.redirect_stderr(stderr):
+                self.assertEqual(_token_for(self._args(password_file=path)), "tok")
+            login.assert_called_once()
+            self.assertIn("prefer 600", stderr.getvalue())
+
+            stderr = io.StringIO()
+            with mock.patch("tools.e64ws_client.login", return_value="tok"), \
+                    contextlib.redirect_stderr(stderr):
+                _token_for(self._args(password="secret"))
+            self.assertIn("--password", stderr.getvalue())
+
+
+class TypedStatusStreamTests(unittest.TestCase):
+    def test_typed_frames_use_strict_validation(self) -> None:
+        from tools.openscale_client import OpenScaleTypedFrame
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.frames = [
+                    OpenScaleTypedFrame("status", {"weight": 2.5, "timer_ms": 100}),
+                    OpenScaleTypedFrame("status", {"weight": True, "ms": 200}),
+                    OpenScaleTypedFrame("status", {"weight": 3.0, "ms": -5}),
+                    OpenScaleTypedFrame("status", {"grams": 4.0, "timestamp": 300}),
+                ]
+
+            def recv_frame(self):
+                if not self.frames:
+                    raise AssertionError("stream should have been closed")
+                return self.frames.pop(0)
+
+            def close(self) -> None:
+                pass
+
+        fake = FakeClient()
+        with mock.patch("tools.scale_bridge.OpenScaleClient", return_value=fake):
+            iterator = _iter_openscale("hds.local")
+            samples = [next(iterator), next(iterator)]
+            iterator.close()
+        self.assertEqual([(s.grams, s.ms) for s in samples], [(2.5, 100.0), (4.0, 300.0)])
 
 
 if __name__ == "__main__":

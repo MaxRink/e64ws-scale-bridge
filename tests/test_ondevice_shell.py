@@ -129,6 +129,11 @@ INSTALL_SCRIPT = textwrap.dedent("""
     python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$cfg" 2>/dev/null \
         && echo "valid=yes" || echo "valid=no"
     [ -e "$cfg.new" ] && echo "leftover=yes" || echo "leftover=no"
+    # The installed tree must contain the shared adapter and the installed
+    # daemon must import it and parse an HDS target / typed frame from there.
+    [ -f /storage/scale-bridge/tools/hds_adapter.py ] && echo "adapter=present" || echo "adapter=missing"
+    python3 -c 'import runpy; m=runpy.run_path("/storage/scale-bridge/ondevice/scalebridged.py", run_name="installed_check"); print("split="+repr(m["_split_ws_url"]("hds.local:8123"))); print("typed="+repr(m["typed_frame_reading"]({"weight": 12.5, "timer_ms": 100})))' 2>/tmp/import.err && echo "import=ok" || echo "import=failed"
+    if [ -s /tmp/import.err ]; then echo "import-err=$(tr '\n' ' ' < /tmp/import.err)"; fi
     set +e
     sh /src/ondevice/install.sh --no-lighttpd > /tmp/second.log 2>&1
     echo "second=$?"
@@ -167,6 +172,10 @@ class InstallerShellTests(unittest.TestCase):
         self.assertEqual(values.get("mode"), "640")
         self.assertEqual(values.get("valid"), "yes")
         self.assertEqual(values.get("leftover"), "no")
+        self.assertEqual(values.get("adapter"), "present")
+        self.assertEqual(values.get("import"), "ok", values.get("import-err"))
+        self.assertEqual(values.get("split"), "('hds.local', 8123, '/snapshot')")
+        self.assertEqual(values.get("typed"), "(12.5, 100.0)")
         self.assertEqual(values.get("second"), "0")
         self.assertEqual(values.get("kept"), "yes")
         # A truncated config stops the installer instead of being kept forever.
@@ -176,6 +185,13 @@ class InstallerShellTests(unittest.TestCase):
 
 class InstallerSourceTests(unittest.TestCase):
     """Source checks for the property a black-box run cannot observe."""
+
+    def test_the_installer_copies_the_shared_hds_adapter(self) -> None:
+        # scale_bridge imports hds_adapter for the HDS/OpenScale parsers, so a
+        # missing copy makes the on-device daemon fail at import time.
+        text = (REPO / "ondevice" / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("hds_adapter.py", text)
+        self.assertTrue((REPO / "tools" / "hds_adapter.py").is_file())
 
     def test_the_installer_never_writes_the_config_in_place(self) -> None:
         # `cat > config.json` leaves a truncated live config after a crash and

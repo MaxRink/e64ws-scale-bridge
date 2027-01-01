@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import io
 import json
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.xenia_emulator import XeniaServer, build_parser
+from tools.xenia_emulator import XeniaServer, build_parser, main
 
 
 MAKO_KEYS = {
@@ -438,6 +439,43 @@ class XeniaLoggingTests(unittest.TestCase):
             self.assertNotIn("line-secret", logs)
         finally:
             server.close()
+
+
+class XeniaLiveSourceTests(unittest.TestCase):
+    def test_start_live_samples_drives_a_shot(self) -> None:
+        from tools.xenia_emulator import XeniaServer
+        from tools.scale_bridge import ScaleSample
+
+        samples = [
+            ScaleSample(0.0, i * 100.0) for i in range(5)
+        ] + [
+            ScaleSample(2.0, 500.0),
+            ScaleSample(10.0, 1000.0),
+            ScaleSample(18.0, 1500.0),
+            ScaleSample(18.0, 2000.0),
+            ScaleSample(18.0, 2500.0),
+            ScaleSample(18.0, 3000.0),
+            ScaleSample(18.0, 3500.0),
+        ]
+        with XeniaServer(finishing_polls=1) as server:
+            thread = server.start_live_samples(samples, source_name="hds-test")
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            snapshot = server.state.snapshot()
+        self.assertEqual(snapshot["phase"], "finishing")
+        self.assertIsNotNone(snapshot["last_shot"])
+
+    def test_cli_accepts_hds_alias_and_rejects_bad_target_before_binding(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["--hds", "hds.local", "--replay-speed", "0"])
+        self.assertEqual(args.openscale, "hds.local")
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--hds", "hds.local", "--replay", "x"])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = main(["--hds", "wss://hds.local/snapshot", "--port", "0"])
+        self.assertEqual(code, 2)
+        self.assertIn("ws://", stderr.getvalue())
 
 
 if __name__ == "__main__":

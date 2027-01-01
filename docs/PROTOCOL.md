@@ -35,7 +35,17 @@ sending and requires `--apply --yes`.
 
 ## Scale parsers
 
-- **Decent 7/10-byte:** `03 CE/CA` + big-endian `uint16` in 0.1 g.
+The parsers live in `tools/hds_adapter.py` and are shared by every tool; the
+`--hds` CLI alias and `--ble-kind hds` name are accepted wherever the OpenScale
+Wi-Fi or Decent BLE source is selected.
+
+- **Half Decent Scale / Decent BLE 7/10-byte:** `03 CE/CA` + big-endian
+  `uint16` in 0.1 g (service `FFF0`, notify `FFF4`).
 - **Generic 0x2A9D:** flags bit 0 = imperial; SI resolution 0.005 kg, imperial
   0.01 lb.
 - **OpenScale snapshot:** untyped `{"grams": number, "ms": number}` at 2/5/10 Hz.
+  Typed status frames use `weight`/`grams` plus `ms`/`timer_ms`/`timestamp`;
+  an unusable typed status frame (missing/non-numeric values, booleans,
+  non-finite numbers or a negative timestamp) is skipped. Malformed untyped
+  snapshot frames remain a protocol error on the host bridge; the on-device
+  daemon logs and skips them. Typed frames are accepted by both paths.

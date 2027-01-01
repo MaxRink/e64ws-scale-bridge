@@ -306,6 +306,28 @@ class CliConfigPrecedenceTests(unittest.TestCase):
                 _, kwargs = self._main(installer_config(), ["--url", url])
                 self.assertEqual(kwargs["url"], url)
 
+    def test_shared_hds_target_forms_are_accepted_and_normalised(self) -> None:
+        cases = (
+            (["--url", "hds.local"], "ws://hds.local/snapshot"),
+            (["--url", "hds.local:8123"], "ws://hds.local:8123/snapshot"),
+            (["--url", "http://hds.local:8123/weigh"],
+             "ws://hds.local:8123/weigh"),
+            (["--hds", "hds.local"], "ws://hds.local/snapshot"),
+            (["--hds", "hds.local:8123"], "ws://hds.local:8123/snapshot"),
+            (["--host", "hds.local:8123"], "ws://hds.local:8123/snapshot"),
+        )
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                code, kwargs = self._main(installer_config(), argv)
+                self.assertEqual(code, 0)
+                self.assertEqual(kwargs["url"], expected)
+
+    def test_a_config_url_accepts_a_bare_host_and_port(self) -> None:
+        config = installer_config()
+        config["url"] = "hds.local:9000/weigh"
+        _, kwargs = self._main(config, [])
+        self.assertEqual(kwargs["url"], "ws://hds.local:9000/weigh")
+
 
 class UrlValidationCliTests(unittest.TestCase):
     """A typo'd ``--url`` is one line on stderr and a non-zero exit.
@@ -598,6 +620,57 @@ class OnDeviceDaemonTests(unittest.TestCase):
             daemon.feed(0.0, 0)
             daemon.feed(0.0, 100)
             self.assertEqual(daemon.state()["shot_count"], 0)
+
+
+class OnDeviceTypedHdsFramesTests(unittest.TestCase):
+    """The daemon consumes the shared HDS typed-frame parser, not only snapshots."""
+
+    def test_typed_status_frames_drive_a_shot_and_bad_ones_are_ignored(self) -> None:
+        typed_frames = [
+            {"type": "battery", "level": 90},
+            {"type": "status", "weight": True, "ms": 0},
+            {"type": "status", "weight": 1.0, "ms": -5},
+        ]
+        for sample in shot_samples():
+            typed_frames.append({
+                "type": "status",
+                "weight": sample["grams"],
+                "timer_ms": sample["ms"],
+            })
+        # A final unusable typed frame must not break the stream or replace state.
+        typed_frames.append({"type": "status", "grams": "bad", "ms": 9999})
+        scale = FakeScale(typed_frames).start()
+        self.addCleanup(scale.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = ScaleDaemon(
+                f"ws://127.0.0.1:{scale.port}/snapshot",
+                state_path=str(Path(tmp) / "state.json"),
+                shots_path=None,
+                detector=ShotDetector(
+                    stable_ms=500,
+                    min_duration_ms=1000,
+                    valid_min_ms=1000,
+                ),
+                finishing_ms=5000,
+                timeout=2,
+            )
+            thread = threading.Thread(target=daemon.run_forever, daemon=True)
+            thread.start()
+            self.addCleanup(daemon.stop)
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                state = daemon.state()
+                if state.get("shot_count", 0) >= 1:
+                    break
+                time.sleep(0.05)
+            state = daemon.state()
+            daemon.stop()
+            thread.join(timeout=3)
+        self.assertEqual(state["shot_count"], 1)
+        self.assertEqual(state["phase"], "finishing")
+        self.assertIsNotNone(state["last_shot"])
+        self.assertAlmostEqual(state["last_shot"]["mass_g"], 18.0, places=1)
+        self.assertTrue(state["last_shot"]["valid"])
 
 
 if __name__ == "__main__":

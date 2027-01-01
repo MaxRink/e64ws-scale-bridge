@@ -19,6 +19,11 @@ from math import isfinite
 from numbers import Real
 from typing import Any, Callable, Mapping
 
+try:
+    from tools.hds_adapter import format_host, parse_hds_target
+except ModuleNotFoundError:  # pragma: no cover - direct script execution
+    from hds_adapter import format_host, parse_hds_target
+
 
 class OpenScaleProtocolError(ValueError):
     """Raised for malformed frames or commands outside the safe boundary."""
@@ -61,9 +66,12 @@ def parse_frame(value: Mapping[str, Any] | str | bytes) -> OpenScaleSnapshot | O
     if frame_type is None:
         if "grams" not in raw or "ms" not in raw:
             raise OpenScaleProtocolError("untyped frame must contain grams and ms")
+        milliseconds = _finite_number(raw["ms"], field="ms")
+        if milliseconds < 0:
+            raise OpenScaleProtocolError("ms must be non-negative")
         return OpenScaleSnapshot(
             grams=_finite_number(raw["grams"], field="grams"),
-            milliseconds=_finite_number(raw["ms"], field="ms"),
+            milliseconds=milliseconds,
             raw=raw,
         )
     if not isinstance(frame_type, str) or not frame_type:
@@ -82,14 +90,14 @@ class OpenScaleClient:
         self,
         host: str = "hds.local",
         *,
-        port: int = 80,
-        path: str = "/snapshot",
+        port: int | None = None,
+        path: str | None = None,
         timeout: float = 6.0,
         websocket_factory: Callable[..., Any] | None = None,
     ) -> None:
-        self.host = host.removeprefix("ws://").removeprefix("http://").rstrip("/")
-        self.port = port
-        self.path = path if path.startswith("/") else "/" + path
+        self.host, self.port, self.path = parse_hds_target(
+            host, port=port, path=path
+        )
         self.timeout = timeout
         self._factory = websocket_factory
         self._socket: Any = None
@@ -97,7 +105,14 @@ class OpenScaleClient:
     @property
     def url(self) -> str:
         suffix = "" if self.port == 80 else f":{self.port}"
-        return f"ws://{self.host}{suffix}{self.path}"
+        return f"ws://{format_host(self.host)}{suffix}{self.path}"
+
+    def __enter__(self) -> "OpenScaleClient":
+        self.connect()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
     def connect(self) -> None:
         if self._socket is not None:
@@ -120,6 +135,8 @@ class OpenScaleClient:
         if self._socket is not None:
             try:
                 self._socket.close()
+            except Exception:  # noqa: BLE001 - closing must not mask the error
+                pass
             finally:
                 self._socket = None
 
@@ -127,14 +144,17 @@ class OpenScaleClient:
         if not isinstance(command, str) or not command:
             raise OpenScaleProtocolError("command must be non-empty text")
         self.connect()
-        self._socket.send(command)
+        try:
+            self._socket.send(command)
+        except Exception as exc:
+            raise OpenScaleProtocolError(f"OpenScale send failed: {exc}") from None
 
     def send_safe(self, command: str, *, allow_tare: bool = False) -> None:
         """Send only read/status/rate commands, plus explicitly enabled tare."""
 
         if not isinstance(command, str):
             raise OpenScaleProtocolError("command must be non-empty text")
-        normalized = command.strip().lower()
+        normalized = " ".join(command.strip().lower().split())
         if normalized == "tare" and allow_tare:
             self.send_text("tare")
             return

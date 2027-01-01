@@ -93,10 +93,15 @@ def _https_context(*, insecure: bool, ca_file: str | None) -> ssl.SSLContext:
     return ssl.create_default_context(cafile=ca_file)
 
 
-def login_error_message(status: int, detail: str) -> str:
-    """Explain the HSG no-password Owner split when a login fails."""
-    message = f"login failed with HTTP {status}: {detail}"
-    if status == 400 and "Wrong password!" in detail:
+def login_error_message(status: int, detail: str, *, secret: str = "") -> str:
+    """Explain the HSG no-password Owner split when a login fails.
+
+    ``detail`` is the server's response text and can echo request fields;
+    ``secret`` (the password) is redacted before the message is returned.
+    """
+    cleaned = redact(detail, secret)
+    message = f"login failed with HTTP {status}: {cleaned}"
+    if status == 400 and "Wrong password!" in cleaned:
         message += (
             "\nHSG note: an empty Owner password is rejected by /rest_api/login"
             " when Role.Owner.LoginData exists but is empty. Set an Owner"
@@ -153,7 +158,9 @@ def _login_request(host: str, role: str, password: str, *, insecure: bool,
             return authorization.removeprefix("Bearer ").strip()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")
-        raise RuntimeError(login_error_message(exc.code, detail)) from exc
+        raise RuntimeError(
+            login_error_message(exc.code, detail, secret=password)
+        ) from None
 
 
 def login(host: str, role: str, password: str, *, insecure: bool,
@@ -205,7 +212,7 @@ def run_request(
     try:
         import websocket  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise RuntimeError("install optional dependency with: python3 -m pip install -r tools/requirements.txt") from exc
+        raise RuntimeError("install optional dependency with: python3 -m pip install -r requirements.txt") from exc
 
     protocol = E64WSProtocol(next_msg_id=int(message.get("msgId", 1)) + 1)
     url = f"wss://{host}:{wss_port}/?token={token}"
@@ -304,7 +311,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("use --action GbsCreateReport; it is a GrinderAction variant")
     if args.request == "GrinderAction" or (args.request and args.request.startswith("GrinderAction")):
         parser.error("use --action for GrinderAction commands so the hazardous-operation guard is applied")
-    data = parse_json(args.data)
+    try:
+        data = parse_json(args.data)
+    except ValueError as exc:
+        parser.error(f"--data is not valid JSON: {exc}")
     if data is not None and not isinstance(data, dict):
         parser.error("--data must be a JSON object")
     if args.action in HAZARDOUS_ACTIONS and not args.allow_hazardous:
@@ -313,32 +323,44 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("direct maintenance command is guarded; add --allow-hazardous only on an isolated owner-controlled test machine")
 
     token = args.token
-    if not token and args.token_file:
-        path = Path(args.token_file)
-        mode = path.stat().st_mode & 0o777
-        if mode & 0o077:
-            print(f"warning: {path} is mode {mode:o}; prefer 600", file=sys.stderr)
-        token = path.read_text().strip()
+    try:
+        if not token and args.token_file:
+            path = Path(args.token_file)
+            mode = path.stat().st_mode & 0o777
+            if mode & 0o077:
+                print(f"warning: {path} is mode {mode:o}; prefer 600", file=sys.stderr)
+            token = path.read_text(encoding="utf-8").strip()
+            if not token:
+                parser.error("token file is empty")
         if not token:
-            parser.error("token file is empty")
-    if not token:
-        if not args.login_role:
-            parser.error("provide --token, --token-file or --login-role")
-        if args.password is not None:
-            password = args.password
-        elif args.password_file:
-            password = Path(args.password_file).read_text().strip()
-        elif args.allow_no_password:
-            print("warning: using the FW-01 SELECT-only no-password workaround; "
-                  "use only on an owner-controlled device", file=sys.stderr)
-            token = login_no_password(args.host, insecure=args.insecure,
-                                      ca_file=args.ca_file)
-            password = None
-        else:
-            password = getpass.getpass("local grinder password: ")
-        if not token:
-            token = login(args.host, args.login_role, password,
-                          insecure=args.insecure, ca_file=args.ca_file)
+            if not args.login_role:
+                parser.error("provide --token, --token-file or --login-role")
+            if args.password is not None:
+                print("warning: --password is visible in shell history and process "
+                      "list; prefer --password-file or the prompt", file=sys.stderr)
+                password = args.password
+            elif args.password_file:
+                path = Path(args.password_file)
+                mode = path.stat().st_mode & 0o777
+                if mode & 0o077:
+                    print(f"warning: {path} is mode {mode:o}; prefer 600", file=sys.stderr)
+                password = path.read_text(encoding="utf-8").strip()
+                if not password:
+                    parser.error("password file is empty")
+            elif args.allow_no_password:
+                print("warning: using the FW-01 SELECT-only no-password workaround; "
+                      "use only on an owner-controlled device", file=sys.stderr)
+                token = login_no_password(args.host, insecure=args.insecure,
+                                          ca_file=args.ca_file)
+                password = None
+            else:
+                password = getpass.getpass("local grinder password: ")
+            if not token:
+                token = login(args.host, args.login_role, password,
+                              insecure=args.insecure, ca_file=args.ca_file)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"e64ws-client: {redact(exc, token or '')}", file=sys.stderr)
+        return 2
 
     protocol = E64WSProtocol()
     if args.request:

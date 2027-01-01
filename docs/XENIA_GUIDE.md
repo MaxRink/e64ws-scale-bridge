@@ -1,22 +1,28 @@
 # Xenia emulator guide
 
-`tools/xenia_emulator.py` is a local, stdlib-only HTTP fixture that imitates the
-four Xenia machine-to-machine (M2M) routes a stock E64 WS polls. It is intended
-for protocol work, replay-driven tests, and a controlled physical experiment. It
-is **not** a coffee-machine emulator, a cloud replacement, or proof that the
+`tools/xenia_emulator.py` is a local HTTP fixture that imitates the four Xenia
+machine-to-machine (M2M) routes a stock E64 WS polls. It is intended for
+protocol work, replay-driven tests, and a controlled physical experiment. It is
+**not** a coffee-machine emulator, a cloud replacement, or proof that the
 grinder's GBS logic consumes the synthetic extraction time.
 
-The fixture and its tests make no outbound network calls. Both listeners bind
-to loopback by default. They use no cloud account, vendor service, or
-official-scale identity, and no grinder is contacted by the test suite.
+The default, `--replay`, `/control/*` and test paths are stdlib-only and make
+no outbound network calls. Both listeners bind to loopback by default. The
+optional live `--openscale`/`--hds` and `--ble` options connect **only** to the
+scale you configure (never to a grinder, cloud or vendor service); they need the
+optional libraries listed below. Nothing here uses a cloud account, vendor
+service, or official-scale identity, and no grinder is contacted by the test
+suite.
 
 ## 1. Requirements and setup
 
 - Python 3.10 or newer.
 - The repository checkout; the emulator imports `tools/scale_bridge.py` for the
   same `ShotDetector` and JSONL replay reader used by the bridge.
-- No `pip install` is needed for the emulator itself. `requirements.txt` is for
-  the E64 WSS, OpenScale Wi-Fi, and optional BLE paths.
+- No `pip install` is needed for the default/replay/control paths.
+  `requirements.txt` is needed only for the E64 WSS path, the live
+  `--openscale`/`--hds` Wi-Fi source (`websocket-client`), and the live `--ble`
+  source (`bleak`; optional extra).
 
 Run the test suite from the repository root:
 
@@ -263,11 +269,15 @@ state-machine input even though it is below the 15 s Sync policy threshold.
 
 ### OpenScale / Half Decent Scale input
 
-The emulator does not open a WebSocket or Bluetooth connection itself. It
-exposes one clean adapter contract: `POST /control/sample` with the scale's
-`grams` and monotonically increasing `ms`. Any owner-supplied HDS/OpenScale
-reader can forward frames to it. This standard-library example is enough to
-adapt a reader:
+The emulator accepts either a live scale source directly
+(`--openscale`/`--hds HOST` for an HDS/OpenScale Wi-Fi snapshot stream, or
+`--ble ADDRESS --ble-kind hds|decent|generic` for BLE) or one clean adapter
+contract: `POST /control/sample` with the scale's `grams` and monotonically
+increasing `ms`. Either option is optional: the live `--hds` source needs
+`websocket-client` and the live `--ble` source needs `bleak` (both in
+`requirements.txt`); the control endpoint path remains stdlib-only. Any
+owner-supplied HDS/OpenScale reader can forward frames to the control endpoint
+instead. This standard-library example is enough to adapt a reader:
 
 ```python
 import json
@@ -450,9 +460,11 @@ contact the vendor cloud or a vendor service as part of this test.
 - **Detector policy is not a wire rule.** The 15 s validity threshold is a
   documented Sync policy choice; the fixture sends measured duration and mass,
   not the detector's `valid` flag.
-- **No built-in HDS/OpenScale/BLE client.** `/control/sample` is the adapter
-  contract; the owner supplies the reader. `--replay` and the control endpoints
-  are the tested paths.
+- **Live HDS/BLE sources are optional and hardware-dependent.** Built-in
+  `--openscale`/`--hds` and `--ble` adapters use the same shared HDS parser as
+  the bridge but require `websocket-client` / `bleak` and a real scale.
+  `/control/sample` remains the stdlib-only adapter contract; `--replay`,
+  `/control/*` and the tests are the offline paths.
 - **No persistence.** State is in memory. Restarting the process clears the
   Sync pair, last shot, and extraction time.
 - **Tests are loopback-only.** The suite uses ephemeral loopback ports and
