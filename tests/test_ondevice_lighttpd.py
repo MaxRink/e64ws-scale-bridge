@@ -7,6 +7,7 @@ import io
 import os
 import re
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -491,6 +492,76 @@ class SnapshotRetentionTests(unittest.TestCase):
             for path in survivors:
                 self.assertEqual(path.read_text(), VENDOR,
                                  f"{path.name} is not a complete snapshot")
+
+
+class SnapshotPlaceholderTests(unittest.TestCase):
+    """A placeholder left by SIGKILL must not consume a retention slot forever."""
+
+    def test_an_empty_placeholder_from_an_earlier_stamp_is_swept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "lighttpd.conf"
+            backup = Path(tmp) / "lighttpd.conf.vendor"
+            config.write_text(VENDOR)
+            for index in range(5):
+                _aged_snapshot(backup, f"{FROZEN_STAMP}.{index + 1}",
+                               COARSE_TICK_NS + index,
+                               f"# revision {index}\n")
+            placeholder = backup.with_name(
+                backup.name + ".20200101T000000Z.7"
+            )
+            placeholder.touch()
+            written = snapshot(config, backup)
+            self.assertFalse(placeholder.exists(),
+                             "a stale empty placeholder survived the sweep")
+            survivors = sorted(Path(tmp).glob("lighttpd.conf.vendor.*"))
+            self.assertEqual(len(survivors), 5)
+            for item in survivors:
+                self.assertGreater(item.stat().st_size, 0,
+                                   f"{item.name} is still an empty placeholder")
+            self.assertIn(written, survivors)
+            self.assertEqual(written.read_text(), VENDOR)
+
+    def test_a_concurrent_writer_keeps_its_placeholder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "lighttpd.conf"
+            backup = Path(tmp) / "lighttpd.conf.vendor"
+            config.write_text(VENDOR)
+            started = threading.Event()
+            release = threading.Event()
+            original = patch_lighttpd._atomic_copy
+            first_call = True
+            lock = threading.Lock()
+
+            def slow_copy(source, destination, **kwargs):
+                nonlocal first_call
+                with lock:
+                    is_first = first_call
+                    first_call = False
+                if is_first:
+                    started.set()
+                    if not release.wait(5):
+                        raise AssertionError("timed out waiting for the release")
+                return original(source, destination, **kwargs)
+
+            with mock.patch.object(patch_lighttpd, "_atomic_copy", slow_copy), \
+                    _frozen_clock(), ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(snapshot, config, backup)
+                self.assertTrue(started.wait(5))
+                placeholders = [
+                    item for item in Path(tmp).glob("lighttpd.conf.vendor.*")
+                    if item.stat().st_size == 0
+                ]
+                self.assertEqual(len(placeholders), 1)
+                second = pool.submit(snapshot, config, backup)
+                self.assertFalse(second.done())
+                self.assertTrue(placeholders[0].exists(),
+                                "the sweep deleted a concurrent writer's placeholder")
+                release.set()
+                one = first.result(timeout=5)
+                two = second.result(timeout=5)
+            self.assertNotEqual(one.name, two.name)
+            for item in (one, two):
+                self.assertEqual(item.read_text(), VENDOR)
 
 
 class E64PhpCompatibilityTests(unittest.TestCase):
