@@ -1,4 +1,6 @@
 # Required for E64 WSS and OpenScale Wi-Fi.
-websocket-client>=1.9.2
+# Ceiling follows the sibling repositories: a future major cannot change
+# behaviour underneath the release gate.
+websocket-client>=1.9.2,<2
 # Optional, only for --ble.
-bleak>=3.1.0; python_version < "4"
+bleak>=3.1.0,<4; python_version < "4"

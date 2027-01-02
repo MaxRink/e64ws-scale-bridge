@@ -115,6 +115,29 @@ class DocumentationAgreementTests(unittest.TestCase):
             self.assertNotIn("four Xenia", text, name)
             self.assertIn("five Xenia", text, name)
 
+    def test_requirements_declare_major_ceilings(self) -> None:
+        text = (REPO / "requirements.txt").read_text(encoding="utf-8")
+        lines = [
+            line.strip() for line in text.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        for requirement in lines:
+            with self.subTest(requirement=requirement):
+                spec = requirement.split(";", 1)[0]
+                self.assertIn(",<", spec,
+                              f"{requirement!r} needs an upper major bound")
+        joined = "\n".join(lines)
+        self.assertIn("websocket-client>=1.9.2,<2", joined)
+        self.assertIn("bleak>=3.1.0,<4", joined)
+
+    def test_ci_installs_requirements_and_imports_both_libraries(self) -> None:
+        text = (REPO / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("-r requirements.txt", text)
+        self.assertIn("pip install", text)
+        self.assertIn("import websocket, bleak", text)
+
     def test_review_followups_lists_every_review_item_with_a_status(self) -> None:
         text = (REPO / "docs" / "REVIEW_FOLLOWUPS.md").read_text(encoding="utf-8")
         rows = [line for line in text.splitlines() if line.startswith("|")]
@@ -125,6 +148,11 @@ class DocumentationAgreementTests(unittest.TestCase):
                 any(marker in row for row in matches for marker in STATUS_MARKERS),
                 f"review item has no explicit status: {item}",
             )
+        for implemented in ("snapshot placeholder", "dependency ceilings"):
+            rows = [row for row in text.splitlines()
+                    if row.startswith("|") and implemented in row.lower()]
+            self.assertTrue(rows)
+            self.assertIn("**implemented**", rows[0], implemented)
         self.assertIn("Nothing in this list is silently dropped", text)
         # The claim is only meaningful if the table also records what *was*
         # dropped, so the correction cannot be quietly deleted.

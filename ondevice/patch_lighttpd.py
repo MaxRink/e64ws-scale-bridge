@@ -40,6 +40,11 @@ looks complete.  A refusal is loud and exits non-zero; the live config is not
 touched.  The installer runs ``lighttpd -t`` before restarting and restores the
 snapshot on failure.
 
+An empty placeholder left by a SIGKILL is swept under the same lock before the
+next snapshot reserves a name, so it neither consumes a retention slot nor can
+be mistaken for a restore point; a concurrent writer keeps its placeholder
+because snapshot writers serialise on the backup directory.
+
 Exit codes: 0 ok, 2 missing config, 3 no vendor redirect block to patch,
 4 missing backup, 5 backup is not a complete config.
 """
@@ -47,11 +52,14 @@ Exit codes: 0 ok, 2 missing config, 3 no vendor redirect block to patch,
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import re
 import shutil
+import stat
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 BEGIN = "# BEGIN E64 scale bridge Xenia HTTP"
@@ -324,22 +332,73 @@ def _reserve_snapshot_path(backup: Path) -> Path:
         return candidate
 
 
-def snapshot(config: Path, backup: Path) -> Path:
-    """Copy the pre-edit config to a unique sibling of *backup*."""
+@contextmanager
+def _snapshot_lock(directory: Path):
+    """Serialise snapshot writers with a flock on the backup directory.
 
-    backup.parent.mkdir(parents=True, exist_ok=True)
-    candidate = _reserve_snapshot_path(backup)
+    The reservation is an empty placeholder that is renamed over only when the
+    copy is complete, so a second patcher must neither sweep it as a stale
+    leftover nor reserve the same name.  Locking the directory itself leaves no
+    extra ``.lock`` file in the snapshot directory, and the kernel releases the
+    lock when the process dies, including on SIGKILL.
+    """
+
+    descriptor = os.open(directory, os.O_RDONLY)
     try:
-        _atomic_copy(config, candidate, preserve_times=False)
-    except BaseException:
-        # Hand the reserved name back: an empty snapshot would count against
-        # SNAPSHOT_KEEP and could prune a complete one.
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def _sweep_empty_placeholders(backup: Path) -> None:
+    """Remove zero-byte snapshot placeholders left by a killed writer.
+
+    Called while holding :func:`_snapshot_lock`, so no live writer owns a
+    placeholder.  The glob covers every stamp in the directory, not only
+    today's: a crash yesterday would otherwise keep consuming one of the
+    ``SNAPSHOT_KEEP`` slots until it aged out.  ``.tmp`` files are left alone
+    because they belong to copies, not to reserved snapshot names.
+    """
+
+    for candidate in backup.parent.glob(backup.name + ".*"):
+        if candidate.name.endswith(".tmp"):
+            continue
+        if SNAPSHOT_STAMP.search(candidate.name) is None:
+            continue
+        try:
+            info = candidate.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+            continue
         try:
             candidate.unlink()
         except OSError:
             pass
-        raise
-    prune_snapshots(backup, protect=candidate)
+
+
+def snapshot(config: Path, backup: Path) -> Path:
+    """Copy the pre-edit config to a unique sibling of *backup*."""
+
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    with _snapshot_lock(backup.parent):
+        _sweep_empty_placeholders(backup)
+        candidate = _reserve_snapshot_path(backup)
+        try:
+            _atomic_copy(config, candidate, preserve_times=False)
+        except BaseException:
+            # Hand the reserved name back: an empty snapshot would count against
+            # SNAPSHOT_KEEP and could prune a complete one.
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+            raise
+        prune_snapshots(backup, protect=candidate)
     print(f"snapshotted pre-edit config to {candidate}")
     return candidate
 

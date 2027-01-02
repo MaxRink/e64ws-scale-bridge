@@ -21,6 +21,19 @@ jobs:
       - name: Unit tests
         run: python -m unittest discover -s tests -p 'test_*.py'
 
+  requirements:
+    name: Declared requirements install and import
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install requirements.txt and import both libraries
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          python -c "import websocket, bleak; print(websocket.__version__, bleak.__version__)"
+
   php:
     name: On-device PHP tests
     runs-on: ubuntu-latest
