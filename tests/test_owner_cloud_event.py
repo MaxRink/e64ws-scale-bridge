@@ -296,6 +296,29 @@ class OwnerCloudEventTests(unittest.TestCase):
         )
         self.assertIs(short["validity"], False)
 
+    def test_retry_reuses_the_source_grind_uuid_and_allows_override(self) -> None:
+        record = self.event_record()
+        first = cloud.payload_from_record(
+            record,
+            grinder_id=self.GRINDER_ID,
+            event_uuid=self.EVENT_UUID,
+        )
+        retry = cloud.payload_from_record(
+            record,
+            grinder_id=self.GRINDER_ID,
+            event_uuid=self.EVENT_UUID,
+        )
+        self.assertEqual(first["grindUuid"], "grind-uuid-1")
+        self.assertEqual(retry["grindUuid"], first["grindUuid"])
+        overridden = cloud.payload_from_record(
+            record,
+            grinder_id=self.GRINDER_ID,
+            event_uuid=self.EVENT_UUID,
+            grind_uuid="3f2a1c9e-0d4b-4e77-9a11-6b2f0c7d8e10",
+        )
+        self.assertEqual(overridden["grindUuid"],
+                         "3f2a1c9e-0d4b-4e77-9a11-6b2f0c7d8e10")
+
     def test_bare_event_and_last_jsonl_value_are_accepted(self) -> None:
         first = {
             "brewTimeMs": 20000,

@@ -32,7 +32,8 @@ python3 tools/scale_bridge.py --ble AA:BB:CC:DD:EE:FF --ble-kind hds --once
 # Send to a dev-unlocked E64 (stock refuses AddBrewEvent).
 # Use a token file, or log in with the current Owner password.
 python3 tools/scale_bridge.py --openscale hds.local \
-  --grinder 192.168.1.50 --token-file /tmp/e64.token --apply --yes
+  --grinder 192.168.1.50 --token-file /tmp/e64.token --apply --yes \
+  --grind-uuid 3f2a1c9e-0d4b-4e77-9a11-6b2f0c7d8e10
 python3 tools/scale_bridge.py --openscale hds.local \
   --grinder 192.168.1.50 --login-role Owner \
   --password-file /tmp/e64-owner.pass --apply --yes
@@ -40,6 +41,9 @@ python3 tools/scale_bridge.py --openscale hds.local \
 
 `--allow-no-password` is the explicit FW-01 workaround for an owner-controlled
 unit with no Owner password. `--apply` changes the grinder and requires `--yes`.
+Pass `--grind-uuid` with the active `grind_log.grind_uuid` so retries and
+replays refer to the same pending grind; without it the bridge falls back to a
+fresh random UUID per event (see [docs/PROTOCOL.md](docs/PROTOCOL.md)).
 The bridge prints the event by default, before any write, and prints the
 grinder's response afterwards. A failed send therefore still records the event
 it attempted. A response with `success: false` is a *refusal*: the reason is
@@ -159,12 +163,12 @@ the assisted dial-in plugin is
 python3 -m unittest discover -s tests -v
 ```
 
-218 Python tests cover the HDS/OpenScale adapter, parsers, shot detection,
+225 Python tests cover the HDS/OpenScale adapter, parsers, shot detection,
 event units, the WSS client's timeout/redaction paths, the Xenia emulator
 routes, the on-device daemon, the lighttpd snapshot/restore patch and these
-docs. **218 is what the suite collects; 203 is what it runs on a host without
+docs. **225 is what the suite collects; 210 is what it runs on a host without
 `php`**, and both numbers are meant literally: `python3 -m unittest discover -s
-tests` prints `Ran 203 tests ... OK (skipped=1)` here, and `Ran 218 tests ...
+tests` prints `Ran 210 tests ... OK (skipped=1)` here, and `Ran 225 tests ...
 OK` where `php` is on `PATH`. Fifteen of them exercise the on-device Xenia endpoints, WebUI page,
 ESP32 ingest and state freshness; they skip as a group when `php` is not on
 `PATH` — `tests/test_ondevice_php.py` raises one `SkipTest` in `setUpClass`, so
@@ -191,6 +195,9 @@ distinction above is the only thing a reader has to keep in mind.
   physical check was transport/login-gate plus a read-only state capture.
 - Stock grinder control is gated; see the stock options.
 - The Xenia emulator is a protocol fixture, not a coffee-machine replacement.
+- `AddBrewEvent` correlation with a pending grind requires the active
+  `grind_log.grind_uuid` (`--grind-uuid`); the bridge does not read the grinder's
+  database, and the random-UUID fallback will not match a pending grind.
 - Known review gaps (token refresh, TLS pinning, WSS reconnect, tare, the
   dropout event path) are listed with their status in
   [docs/REVIEW_FOLLOWUPS.md](docs/REVIEW_FOLLOWUPS.md); they are not silently

@@ -90,8 +90,8 @@ The POST body is:
 | Field | Unit / type | Meaning |
 |---|---|---|
 | `eventUuid` | string | New idempotency key for this cloud event; generated per run unless overridden |
+| `grindUuid` | string | Grind id; preserved from the source event when present, overridden by `--grind-uuid`, otherwise a fresh random UUID fallback |
 | `grinderId` | string | The owner's grinder id from the owner's account, not an official scale serial |
-| `grindUuid` | string | Grind id; preserved from the scale-bridge event when present |
 | `brewTimeMs` | integer ms | Measured shot duration |
 | `brewWeightMg` | integer mg | Measured shot mass |
 | `validity` | boolean | Source event value, else the documented `>15 s` Sync window |
@@ -202,8 +202,14 @@ the token.
 
 If a request times out after the server may have accepted it, do not blindly
 send a new event with a new UUID. Re-run with the same `--event-uuid` and the
-same `--grind-uuid` so a server that deduplicates can recognise the retry. If
-the server does not deduplicate, a retry can create a duplicate brew event.
+same `--grind-uuid` so a server that deduplicates can recognise the retry. A
+`scale_bridge.py --json` event carries `grindUuid` when it was built with
+`--grind-uuid`; `--replay-event` preserves that value automatically, and
+`--grind-uuid` overrides it. When neither the source event nor the flag
+carries one, this tool keeps the explicit UUID-generation fallback: it mints a
+fresh random `grindUuid` (and `eventUuid`), which cannot refer to an existing
+grinder grind. If the server does not deduplicate, a retry can create a
+duplicate brew event.
 
 ### 7. Verify and clean up
 
@@ -436,7 +442,9 @@ server may or may not deduplicate by `eventUuid`.
   tool does not create, claim, bind, unbind, or transfer a device.
 - **Bearer tokens only.** There is no OAuth login, refresh, device-code flow,
   mTLS, client certificate, or token storage.
-- **No retries, queue, or offline mode.** One invocation is one POST.
+- **No retries, queue, or offline mode.** One invocation is one POST. Retry
+  correlation requires passing the same `--event-uuid` and `--grind-uuid` (or
+  replaying the same event that already carries them).
 - **No response-body display.** This is deliberate; use the server's own
   dashboard or app for server-side diagnostics.
 - **No proxy support.** Environment proxies are disabled so a token cannot be
