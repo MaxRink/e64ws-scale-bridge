@@ -152,6 +152,9 @@ python3 tools/scale_bridge.py --replay examples/shot.jsonl --once --json
 
 - No event printed: the sample rate is too low or the baseline never settled.
 - Event is `validity: false`: the detected duration is under 15 s.
+- `grindUuid` in a replayed/retried event changes: pass `--grind-uuid` with the
+  active `grind_log.grind_uuid`; the default is a fresh random UUID per event.
+  An invalid UUID is refused with exit 2 before anything is sent.
 - `server closed the connection` on stock: expected; `AddBrewEvent` is dev-only.
 - `the grinder refused AddBrewEvent: ...` (exit 3): the event was sent and the
   grinder declined it; the reason is on stderr. Exit 2 means it was never

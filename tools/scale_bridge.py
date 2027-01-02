@@ -522,19 +522,53 @@ class BleSource:
 # ------------------------------------------------------------------ grinder side
 
 
+def normalize_grind_uuid(value: object) -> str:
+    """Return a canonical 36-character UUID string for an E64 grind id.
+
+    The wire field is a UUID string: the grinder converts it to a ``QUuid`` and
+    resolves the active ``grind_log.grind_uuid`` row to its internal 64-bit
+    ``grind_id`` for pending-brew matching.  Accept the usual alternate spellings
+    (uppercase, braces, 32-hex) but emit the canonical lowercase hyphenated form
+    that ``grind_log`` stores as its 36-byte ASCII value.  The nil UUID is refused
+    because it cannot identify a grind.
+    """
+
+    if isinstance(value, uuid.UUID):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError("grind UUID must not be empty")
+        try:
+            parsed = uuid.UUID(text)
+        except (ValueError, AttributeError):
+            raise ValueError(f"grind UUID is not a valid UUID: {value!r}") from None
+    else:
+        raise ValueError("grind UUID must be a string")
+    if parsed.int == 0:
+        raise ValueError("grind UUID must not be the nil UUID")
+    return str(parsed)
+
+
 def build_add_brew_event(
     shot: Shot,
     *,
     dose_index: int = 1,
     machine_name: str = "scale-bridge",
     group_head: str = "0",
+    grind_uuid: str | None = None,
 ) -> dict[str, Any]:
     if shot.mass_g <= 0:
         raise ValueError("shot mass must be positive")
     if shot.duration_ms <= 0:
         raise ValueError("shot duration must be positive")
+    resolved_grind_uuid = (
+        normalize_grind_uuid(grind_uuid)
+        if grind_uuid is not None
+        else str(uuid.uuid4())
+    )
     return {
-        "grindUuid": str(uuid.uuid4()),
+        "grindUuid": resolved_grind_uuid,
         "machineName": machine_name,
         "groupHead": group_head,
         "doseIndex": int(dose_index),
@@ -671,6 +705,11 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if args.apply and not args.yes:
         raise ValueError("--apply changes the grinder; add --yes after reviewing a dry run")
+    grind_uuid = (
+        normalize_grind_uuid(args.grind_uuid)
+        if args.grind_uuid is not None
+        else None
+    )
     detector = ShotDetector(
         baseline_samples=args.baseline_samples,
         start_threshold_g=args.start_threshold_g,
@@ -691,6 +730,7 @@ def _run(args: argparse.Namespace) -> int:
             dose_index=args.dose_index,
             machine_name=args.machine_name,
             group_head=args.group_head,
+            grind_uuid=grind_uuid,
         )
         record: dict[str, Any] = {"shot": shot.as_dict(), "event": event}
         # Print and flush the event *before* the write.  A failing transport
@@ -804,6 +844,13 @@ def build_parser() -> argparse.ArgumentParser:
     grinder.add_argument("--dose-index", type=int, default=1)
     grinder.add_argument("--machine-name", default="scale-bridge")
     grinder.add_argument("--group-head", default="0")
+    grinder.add_argument(
+        "--grind-uuid",
+        help=(
+            "active E64 grind_log.grind_uuid for AddBrewEvent; reuse it on "
+            "retry/replay (default: a fresh random UUID per event)"
+        ),
+    )
     grinder.add_argument("--wss-port", type=int, default=9997)
     grinder.add_argument("--preflight", action="store_true",
                          help="log in and read RequestDriverState, then exit; no AddBrewEvent")

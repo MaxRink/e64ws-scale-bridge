@@ -115,6 +115,16 @@ class DocumentationAgreementTests(unittest.TestCase):
             self.assertNotIn("four Xenia", text, name)
             self.assertIn("five Xenia", text, name)
 
+    def test_grind_uuid_correlation_is_documented(self) -> None:
+        protocol = (REPO / "docs" / "PROTOCOL.md").read_text(encoding="utf-8")
+        owner = (REPO / "docs" / "OWNER_CLOUD_EVENT.md").read_text(encoding="utf-8")
+        self.assertIn("--grind-uuid", protocol)
+        self.assertNotIn("UUID generated per event", protocol)
+        self.assertIn("Grind UUID correlation", protocol)
+        self.assertIn("grind_log", protocol)
+        self.assertIn("--grind-uuid", owner)
+        self.assertIn("fresh random UUID", owner)
+
     def test_review_followups_lists_every_review_item_with_a_status(self) -> None:
         text = (REPO / "docs" / "REVIEW_FOLLOWUPS.md").read_text(encoding="utf-8")
         rows = [line for line in text.splitlines() if line.startswith("|")]

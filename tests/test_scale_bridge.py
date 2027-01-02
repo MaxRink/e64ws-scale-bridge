@@ -18,6 +18,7 @@ from tools.scale_bridge import (
     _token_for,
     build_add_brew_event,
     build_parser,
+    normalize_grind_uuid,
     iter_openscale as _iter_openscale,
     main,
     parse_ble_weight,
@@ -319,6 +320,105 @@ class EventTests(unittest.TestCase):
         shot = Shot(0, 0, 0, 0, 0, 0, 0, False, "none")
         with self.assertRaises(ValueError):
             build_add_brew_event(shot)
+
+
+class GrindUuidTests(unittest.TestCase):
+    """The wire grindUuid must be the active grind_log UUID, not a fresh roll.
+
+    ``GbsService::matchBrewEventToPending`` compares the event's internal
+    64-bit grind id (resolved from this UUID via ``GrindLogSql::grindIdForUuid``)
+    with the pending grind.  A retry or replay therefore has to carry the same
+    UUID that the grinder used for the original grind.
+    """
+
+    UUID = "3F2A1C9E-0D4B-4E77-9A11-6B2F0C7D8E10"
+    CANONICAL = "3f2a1c9e-0d4b-4e77-9a11-6b2f0c7d8e10"
+
+    @staticmethod
+    def _shot() -> Shot:
+        return Shot(
+            start_ms=0.0,
+            end_ms=24_600.0,
+            duration_ms=24_600.0,
+            baseline_g=0.0,
+            mass_g=18.0,
+            peak_g=18.0,
+            sample_count=246,
+            valid=True,
+            reason="stable weight",
+        )
+
+    def test_supplied_grind_uuid_is_canonicalised_and_reused(self) -> None:
+        first = build_add_brew_event(self._shot(), grind_uuid=self.UUID)
+        second = build_add_brew_event(self._shot(), grind_uuid=self.UUID)
+        self.assertEqual(first["grindUuid"], self.CANONICAL)
+        self.assertEqual(second["grindUuid"], first["grindUuid"])
+        self.assertEqual(normalize_grind_uuid("3f2a1c9e0d4b4e779a116b2f0c7d8e10"),
+                         self.CANONICAL)
+
+    def test_fallback_generates_a_fresh_uuid_per_event(self) -> None:
+        first = build_add_brew_event(self._shot())
+        second = build_add_brew_event(self._shot())
+        self.assertNotEqual(first["grindUuid"], second["grindUuid"])
+        for event in (first, second):
+            self.assertEqual(len(event["grindUuid"]), 36)
+            self.assertEqual(normalize_grind_uuid(event["grindUuid"]),
+                             event["grindUuid"])
+
+    def test_invalid_grind_uuid_is_refused(self) -> None:
+        for value in ("", "not-a-uuid", "00000000-0000-0000-0000-000000000000", 123):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    normalize_grind_uuid(value)
+                with self.assertRaises(ValueError):
+                    build_add_brew_event(self._shot(), grind_uuid=value)  # type: ignore[arg-type]
+
+    def _replay(self, directory: str) -> str:
+        path = os.path.join(directory, "shot.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            for grams, ms in ApplyAuditTests.POINTS:
+                handle.write(json.dumps({"grams": grams, "ms": float(ms)}) + "\n")
+        return path
+
+    def _args(self, replay: str, *extra: str) -> list[str]:
+        return [
+            "--replay", replay, "--grinder", "192.0.2.1", "--token", "test-token",
+            "--apply", "--yes", "--once",
+            "--baseline-samples", "2", "--min-duration-ms", "400",
+            "--valid-min-ms", "400", "--stable-ms", "200",
+            *extra,
+        ]
+
+    def test_replay_and_retry_use_the_supplied_grind_uuid(self) -> None:
+        sent: list[dict] = []
+
+        def capture(*args: object, **_kwargs: object) -> dict:
+            sent.append(dict(args[2]))  # type: ignore[arg-type]
+            return {"success": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            replay = self._replay(tmp)
+            with mock.patch("tools.scale_bridge.send_add_brew_event", capture):
+                for _ in range(2):
+                    with contextlib.redirect_stdout(io.StringIO()), \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        code = main(self._args(replay, "--grind-uuid", self.UUID))
+                    self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual([event["grindUuid"] for event in sent],
+                         [self.CANONICAL, self.CANONICAL])
+
+    def test_cli_refuses_an_invalid_grind_uuid_before_sending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            replay = self._replay(tmp)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch("tools.scale_bridge.send_add_brew_event") as send, \
+                    contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = main(self._args(replay, "--grind-uuid", "garbage"))
+            self.assertEqual(code, 2)
+            send.assert_not_called()
+            self.assertIn("grind UUID", stderr.getvalue())
 
 
 class ApplyAuditTests(unittest.TestCase):
